@@ -148,8 +148,6 @@ Glyph/
 └── .gitignore
 ```
 
-## Notes on Development, Data & Limitations
+## Data & Licensing
 
-- **AI-assisted development:** Built iteratively with AI coding tools used to accelerate scaffolding, UI polish, and refactoring, with core architecture, evaluation splits, testing, and debugging reviewed and verified locally.
-- **Data & licensing:** Raw datasets and binary weights are not committed. Trained on the **IAM Handwriting Database** (CC BY-NC 4.0, noncommercial research only; Marti & Bunke, 2002; [Zenodo 19003721](https://zenodo.org/records/19003721)), **GNHK** (CC-BY-4.0), and **EMNIST ByClass** (NIST SD19, local research input only for `CharNet`; Cohen et al., 2017).
-- **Limitations & roadmap:** Isolated single words only (no full-page note segmentation yet), ~26.6% (`33/124`) of IAM test writers saw slight declines at 10 random labels, and IAM lacks verified multi-session timestamps. Planned next steps: full-page note segmentation (page → lines → words) and an always-on client-side browser demo.
+Raw datasets and binary weights are not committed. Trained on the **IAM Handwriting Database** (CC BY-NC 4.0, noncommercial research only; Marti & Bunke, 2002; [Zenodo 19003721](https://zenodo.org/records/19003721)), **GNHK** (CC-BY-4.0), and **EMNIST ByClass** (NIST SD19, local research input only for `CharNet`; Cohen et al., 2017).
