@@ -1,0 +1,18 @@
+# Local environment, caches & OS metadata
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+.env*
+*.log
+
+# Local-only user profiles, datasets & binary weights (NEVER commit)
+profiles/
+data/
+artifacts/
+*.pt
+*.pth
+*.npz
+*.u8
+*.tar
+*.zip
