@@ -249,6 +249,12 @@ def _logsumexp(a: float, b: float) -> float:
 
 def ctc_prefix_beam_decode(logits: torch.Tensor, beam_size: int = 8) -> str:
     """Lexicon-free visual CTC prefix beam search (no language model or dictionary)."""
+    beams = top_k_prefix_beams(logits, beam_size=beam_size)
+    return beams[0] if beams else ""
+
+
+def top_k_prefix_beams(logits: torch.Tensor, beam_size: int = 4) -> list[str]:
+    """Return top-K lexicon-free visual CTC prefix beam strings (highest probability first)."""
     log_p = logits.log_softmax(-1).numpy()
     T, C = log_p.shape
     beams: dict[tuple[int, ...], tuple[float, float]] = {(): (0.0, -math.inf)}
@@ -274,8 +280,11 @@ def ctc_prefix_beam_decode(logits: torch.Tensor, beam_size: int = 8) -> str:
                         nxt[new_p][1] = _logsumexp(nxt[new_p][1], p_tot + lp)
         ranked = sorted(nxt.items(), key=lambda kv: _logsumexp(kv[1][0], kv[1][1]), reverse=True)
         beams = {p: (v[0], v[1]) for p, v in ranked[:beam_size]}
-    best = max(beams.items(), key=lambda kv: _logsumexp(kv[1][0], kv[1][1]))[0]
-    return "".join(ALPHABET[i - 1] for i in best)
+    out = [
+        "".join(ALPHABET[i - 1] for i in p)
+        for p, _ in sorted(beams.items(), key=lambda kv: _logsumexp(kv[1][0], kv[1][1]), reverse=True)
+    ]
+    return [s for s in out if s]
 
 
 def edits(ref: str, pred: str) -> tuple[int, int, int]:
@@ -733,15 +742,15 @@ def apply_local_residual(logits: torch.Tensor, h: torch.Tensor, v: torch.Tensor,
 # 6. Stateless Recognizer, Alignment-Free Rescoring & Local Profile Engine
 # =============================================================================
 
-DEFAULT_RULE = Rule(method="gradient", scale=0.025, shrink=4.0, local=9.0, sharpness=8.0, minimum=5)
+DEFAULT_RULE = Rule(method="gradient", scale=0.025, shrink=8.0, local=9.0, sharpness=8.0, minimum=5)
 
 
 def discover_models(root: Path = ROOT) -> dict[str, tuple[str, Path]]:
     found: dict[str, tuple[str, Path]] = {}
     candidates = [
-        ("v2_iam_gnhk", "Best accuracy (Recommended)", root / "artifacts/v2_iam_gnhk.pt"),
-        ("v2_iam_extra", "Balanced", root / "artifacts/v2_iam_extra.pt"),
-        ("crnn410", "Lightweight (Faster)", root / "artifacts/crnn410.pt"),
+        ("v2_iam_gnhk", "Balanced", root / "artifacts/v2_iam_gnhk.pt"),
+        ("v2_iam_extra", "Alternate", root / "artifacts/v2_iam_extra.pt"),
+        ("crnn410", "Fast", root / "artifacts/crnn410.pt"),
     ]
     seen: set[Path] = set()
     for key, label, path in candidates:
@@ -751,6 +760,8 @@ def discover_models(root: Path = ROOT) -> dict[str, tuple[str, Path]]:
     art_dir = root / "artifacts"
     if art_dir.is_dir():
         for path in sorted(art_dir.glob("*.pt")):
+            if path.stem == "charnet" or path.stem.startswith("charnet_"):
+                continue
             if path.resolve() not in seen and path.is_file():
                 found[path.stem] = (f"{path.stem} (local checkpoint)", path)
     return found
@@ -852,17 +863,69 @@ class Recognizer:
         return [decode(z.argmax(-1).tolist()) for z in self.score(images, states, batch)]
 
 
-def ctc_rescore_ensemble(logits_per_model: list[torch.Tensor], weights: list[float] | None = None) -> str:
-    """Alignment-free CTC log-likelihood rescoring across independently trained models.
+def shear_tensor(x: torch.Tensor, slant: float) -> torch.Tensor:
+    """Apply mild horizontal affine shear for test-time slant augmentation."""
+    if slant == 0.0:
+        return x
+    n, _, h, w = x.shape
+    theta = torch.zeros((n, 2, 3), dtype=x.dtype, device=x.device)
+    theta[:, 0, 0] = 1.0
+    theta[:, 0, 1] = slant * h / w
+    theta[:, 1, 1] = 1.0
+    grid = F.affine_grid(theta, x.shape, align_corners=False)
+    return F.grid_sample(x, grid, align_corners=False)
+
+
+def score_slant_tta(
+    rec: Recognizer,
+    arr: np.ndarray,
+    state: State | None = None,
+    slants: tuple[float, ...] = (-0.12, 0.0, 0.12),
+) -> list[torch.Tensor]:
+    """Score one strip across mild slant views (supports frozen or adapted State)."""
+    x0 = torch.from_numpy(batch_images([arr])).to(rec.device, dtype=torch.float32) / 255.0
+    xs = torch.cat([shear_tensor(x0, s) for s in slants], dim=0)
+    codes = None
+    if state is not None and state.code is not None:
+        codes = state.code.unsqueeze(0).expand(len(slants), -1).to(rec.device)
+    with torch.no_grad():
+        z, h, v = conditioned(rec.model, xs, codes)
+        z = z.cpu()
+        n_f = arr.shape[1] // STRIDE
+        outs = []
+        need_adj = state is not None and state.keys is not None
+        if need_adj:
+            h, v = h.cpu(), v.cpu()
+        for j in range(len(slants)):
+            a = z[j, :n_f]
+            if need_adj:
+                a = apply_local_residual(a, h[j, :n_f], v[j, :n_f], state)
+            outs.append(a.clone())
+    return outs
+
+
+def ctc_rescore_ensemble(
+    logits_per_model: list[torch.Tensor],
+    weights: list[float] | None = None,
+    *,
+    beam_candidates: bool = False,
+    beam_size: int = 4,
+) -> str:
+    """Alignment-free CTC log-likelihood rescoring across independently trained models/views.
 
     Avoids peak-frame shift collisions that break naive frame-by-frame logit averaging.
+    When beam_candidates=True and greedy decodes disagree, also rescores top-K prefix beams.
     """
     ws = weights or [1.0] * len(logits_per_model)
-    cands = set()
-    for z in logits_per_model:
-        s = decode(z.argmax(-1).tolist())
-        if s and valid_text(s):
-            cands.add(s)
+    greedy_cands = {decode(z.argmax(-1).tolist()) for z in logits_per_model}
+    if len(greedy_cands) == 1:
+        return next(iter(greedy_cands))
+    cands = {s for s in greedy_cands if s and valid_text(s)}
+    if beam_candidates:
+        for z in logits_per_model:
+            for s in top_k_prefix_beams(z, beam_size=beam_size):
+                if valid_text(s):
+                    cands.add(s)
     if len(cands) == 1:
         return next(iter(cands))
     log_ps = [z.log_softmax(-1).unsqueeze(1) for z in logits_per_model]  # [T, 1, C]
@@ -1415,6 +1478,163 @@ def _cli(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0
     return 1
+
+
+# =============================================================================
+# 8. Isolated Character Recognizer (CharNet, EMNIST ByClass 62 classes + FiLM)
+# =============================================================================
+
+CHAR_ALPHABET = string.digits + string.ascii_uppercase + string.ascii_lowercase
+CHAR_INDEX = {c: i for i, c in enumerate(CHAR_ALPHABET)}
+
+
+def char_strip(image, *, box: int = 24, size: int = 28, blur: float = 0.8) -> np.ndarray:
+    """Normalize an isolated letter/digit into an EMNIST-matched 28×28 uint8 white-ink-on-zero crop."""
+    from PIL import ImageFilter
+
+    im = trim_margin(image)
+    w, h = im.size
+    ink = ImageOps.invert(ImageOps.autocontrast(im, cutoff=(0, 1)))
+    # Preserve aspect ratio, fitting the longest side inside `box` (EMNIST spans ~23–24px inside 28×28).
+    scale = box / max(1, w, h)
+    nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+    resized = ink.resize((nw, nh), Image.Resampling.LANCZOS)
+    out = np.zeros((size, size), dtype=np.uint8)
+    ox, oy = (size - nw) // 2, (size - nh) // 2
+    out[oy : oy + nh, ox : ox + nw] = np.asarray(resized, dtype=np.uint8)
+    # Gently thicken ultra-thin mouse/stylus glyphs so strokes match EMNIST weight.
+    if float((out > 40).mean()) < 0.095:
+        thicker = ImageOps.invert(im.filter(ImageFilter.MinFilter(3)))
+        thicker = ImageOps.autocontrast(thicker, cutoff=(0, 1)).resize((nw, nh), Image.Resampling.LANCZOS)
+        out = np.zeros((size, size), dtype=np.uint8)
+        out[oy : oy + nh, ox : ox + nw] = np.asarray(thicker, dtype=np.uint8)
+    if blur > 0:
+        # Match NIST SD19 / EMNIST Gaussian anti-aliasing halo before peak-normalizing.
+        a = np.asarray(Image.fromarray(out).filter(ImageFilter.GaussianBlur(radius=blur)), dtype=np.float32)
+        if a.max() > 0:
+            out = np.clip(a * (255.0 / float(a.max())), 0.0, 255.0).astype(np.uint8)
+    if not out.any():
+        raise ValueError("Empty character crop")
+    return out
+
+
+class CharNet(nn.Module):
+    """Compact SE-ResNet classifier for 28×28 isolated handwritten letters & digits (62 classes)."""
+
+    def __init__(self, dropout: float = 0.25):
+        super().__init__()
+        self.stem = nn.Sequential(*_conv_bn_silu(1, 32), *_conv_bn_silu(32, 32))
+        self.trunk = nn.Sequential(
+            SEBlock(32, 48), nn.MaxPool2d(2),
+            SEBlock(48, 96), nn.MaxPool2d(2),
+            SEBlock(96, 160), nn.Dropout2d(dropout * 0.5),
+            SEBlock(160, 160),
+        )
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.drop = nn.Dropout(dropout)
+        self.readout = nn.Linear(160, len(CHAR_ALPHABET))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.readout(self.drop(self.pool(self.trunk(self.stem(x))).flatten(1)))
+
+
+def char_logits_with_code(model: CharNet, x: torch.Tensor, code: torch.Tensor | None = None) -> torch.Tensor:
+    """Functional FiLM at every BatchNorm2d output of CharNet (leaves weights untouched)."""
+    if code is None:
+        return model(x)
+    pos = 0
+
+    def walk(op, a):
+        nonlocal pos
+        if isinstance(op, nn.Sequential):
+            for child in op:
+                a = walk(child, a)
+            return a
+        if isinstance(op, SEBlock):
+            y = walk(op.main, a)
+            y = y * op.se(y)
+            return F.silu(walk(op.skip, a) + y)
+        y = op(a)
+        if isinstance(op, nn.BatchNorm2d):
+            c = op.num_features
+            gain, offset = code[:, pos : pos + 2 * c].chunk(2, dim=1)
+            pos += 2 * c
+            y = y * (1.0 + gain[:, :, None, None]) + offset[:, :, None, None]
+        return y
+
+    feat = model.pool(walk(model.trunk, walk(model.stem, x))).flatten(1)
+    if pos != code.shape[1]:
+        raise ValueError("Unconsumed CharNet FiLM coordinates")
+    return model.readout(feat)
+
+
+def save_char_checkpoint(model: CharNet, path: str | Path, *, model_config: dict | None = None, meta: dict | None = None) -> Path:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(
+        format="glyph-char-1",
+        arch="charnet",
+        alphabet=CHAR_ALPHABET,
+        model_config=dict(model_config or {}),
+        weights={k: v.detach().cpu() for k, v in model.state_dict().items()},
+    )
+    if meta:
+        payload["meta"] = meta
+    torch.save(payload, out)
+    return out
+
+
+def load_char_checkpoint(path: str | Path, device: str = "cpu") -> tuple[CharNet, dict]:
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if state.get("format") != "glyph-char-1" or state.get("alphabet") != CHAR_ALPHABET:
+        raise ValueError("Incompatible CharNet checkpoint format or alphabet")
+    model = CharNet(**state.get("model_config", {}))
+    model.load_state_dict(state["weights"])
+    if any(not torch.isfinite(t).all() for t in model.state_dict().values()):
+        raise ValueError("Nonfinite tensor in CharNet checkpoint")
+    return model.eval().to(device).requires_grad_(False), state
+
+
+class CharRecognizer:
+    """Stateless isolated-character recognizer with reversible FiLM writer calibration."""
+
+    def __init__(self, checkpoint: str | Path, device: str = "cpu", *, scale: float = 0.04, shrink: float = 6.0, minimum: int = 3):
+        self.device = device
+        self.model, self.info = load_char_checkpoint(checkpoint, device)
+        self.info.pop("weights", None)
+        self.support_model = load_char_checkpoint(checkpoint, "cpu")[0] if device != "cpu" else self.model
+        self.sizes = bn_channels(self.support_model)
+        self.scale = scale
+        self.shrink = shrink
+        self.minimum = minimum
+
+    @torch.enable_grad()
+    def char_evidence(self, arr: np.ndarray, ch: str, temperature: float = 1.5) -> torch.Tensor:
+        if ch not in CHAR_INDEX:
+            raise ValueError(f"Unsupported character: {ch!r}")
+        x = torch.from_numpy(arr[None, None].astype(np.float32) / 255.0)
+        # Work around PyTorch 2.16 macOS arm64 CPU singleton backward bug.
+        xx = torch.cat((x, x), dim=0)
+        yy = torch.tensor([CHAR_INDEX[ch], CHAR_INDEX[ch]], dtype=torch.long)
+        code = torch.zeros(2, code_size(self.support_model), dtype=torch.float32, requires_grad=True)
+        z = char_logits_with_code(self.support_model, xx, code) / temperature
+        loss = F.cross_entropy(z, yy, reduction="sum")
+        (dcode,) = torch.autograd.grad(loss, (code,))
+        return (-dcode[0]).detach().cpu().clone()
+
+    def build_code(self, directions: list[torch.Tensor]) -> torch.Tensor | None:
+        if len(directions) < self.minimum:
+            return None
+        unit = normalize_direction(torch.stack(directions), self.sizes)
+        return self.scale * unit.sum(dim=0) / (len(directions) + self.shrink)
+
+    @torch.no_grad()
+    def predict(self, arr: np.ndarray, code: torch.Tensor | None = None, topk: int = 3) -> list[tuple[str, float]]:
+        x = torch.from_numpy(arr[None, None].astype(np.float32) / 255.0).to(self.device)
+        c = code.unsqueeze(0).to(self.device) if code is not None else None
+        probs = char_logits_with_code(self.model, x, c)[0].softmax(-1).cpu()
+        vals, idxs = probs.topk(min(topk, len(CHAR_ALPHABET)))
+        return [(CHAR_ALPHABET[int(i)], float(v)) for v, i in zip(vals, idxs)]
 
 
 if __name__ == "__main__":

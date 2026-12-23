@@ -12,14 +12,21 @@ from PIL import Image, ImageDraw
 
 from glyph_core import (
     ALPHABET,
+    CHAR_ALPHABET,
+    CHAR_INDEX,
     CRNN,
     CRNNv2,
+    CharNet,
+    CharRecognizer,
     DEFAULT_RULE,
     GlyphEngine,
     Rule,
     STRIDE,
     batch_images,
+    bn_channels,
     bucket_width,
+    char_logits_with_code,
+    char_strip,
     code_size,
     conditioned,
     ctc_loss,
@@ -29,9 +36,11 @@ from glyph_core import (
     edits,
     encode_text,
     extract_evidence,
+    load_char_checkpoint,
     load_checkpoint,
     min_ctc_steps,
     preflight_report,
+    save_char_checkpoint,
     strip,
     torch,
     trim_margin,
@@ -288,6 +297,236 @@ class RealCheckpointAndDemoTests(unittest.TestCase):
             demo2 = DemoState(device="cpu", root=tmp_root)
             self.assertFalse(demo2.untrained)
             self.assertIn("tiny", demo2.available)
+
+    def test_hosted_session_isolation_consent_and_eviction(self):
+        """Verify hosted mode enforces opt-in consent, isolates visitor sessions, and evicts LRU."""
+        from demo import DemoState
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = DemoState(device="cpu", root=Path(tmp), hosted=True, max_sessions=2)
+            self.assertTrue(state.hosted)
+            self.assertFalse(state.persistent)
+            img = _data_url(_synthetic_word_image())
+
+            # Consent is hard-enforced on user-submitted images in hosted mode.
+            with self.assertRaises(PermissionError):
+                state.predict(dict(image=img, trim_margin=True), sid="a" * 32)
+            with self.assertRaises(PermissionError):
+                state.confirm(dict(image=img, text="hi", trim_margin=True), sid="a" * 32)
+
+            # Session A and Session B stay strictly isolated.
+            sid_a, sid_b, sid_c = "a" * 32, "b" * 32, "c" * 32
+            state.confirm(dict(image=img, text="hi", trim_margin=True, consent=True), sid=sid_a)
+            self.assertEqual(state.profile_info(sid_a)["count"], 1)
+            self.assertEqual(state.profile_info(sid_b)["count"], 0)
+
+            # LRU cap (max_sessions=2) evicts oldest session A when C joins.
+            state.predict(dict(image=img, trim_margin=True, consent=True), sid=sid_c)
+            self.assertEqual(state.session_count, 2)
+            self.assertEqual(state.profile_info(sid_a)["count"], 0)
+
+            # Explicit delete wipes visitor profile immediately.
+            state.confirm(dict(image=img, text="yo", trim_margin=True, consent=True), sid=sid_b)
+            res = state.delete_profile(sid_b)
+            self.assertEqual(res["profile"]["count"], 0)
+            self.assertEqual(state.profile_info(sid_b)["count"], 0)
+
+    def test_smart_trim_and_correct_endpoint(self):
+        """Verify smart_trim preserves narrow single-letter headroom and /api/correct updates state."""
+        from demo import DemoState, smart_trim
+
+        # Narrow single letter gets vertical padding while wide words keep tight crop.
+        narrow = Image.new("L", (160, 160), 255)
+        ImageDraw.Draw(narrow).ellipse((65, 50, 95, 110), outline=0, width=5)
+        st = smart_trim(narrow)
+        self.assertGreater(st.height, 62 * 1.6)
+
+        wide = Image.new("L", (400, 140), 255)
+        ImageDraw.Draw(wide).text((60, 55), "hello", fill=0)
+        sw = smart_trim(wide)
+        self.assertGreater(sw.width / max(1, sw.height), 1.2)
+
+        # Verify DemoState.correct updates saved label in place and changes exact state.
+        with tempfile.TemporaryDirectory() as tmp:
+            state = DemoState(device="cpu", root=Path(tmp), persistent=True)
+            ids = []
+            for i in range(5):
+                b = Image.new("L", (160 + i * 10, 48), 255)
+                ImageDraw.Draw(b).text((12, 14), f"w{i}", fill=0)
+                ids.append(state.confirm(dict(image=_data_url(b), text=f"bad{i}", trim_margin=True))["id"])
+            norm_before = state.profile_info()["film_norm"]
+            res = state.correct(dict(id=ids[0], text="good0"))
+            self.assertEqual(res["text"], "good0")
+            labels = [e["text"] for e in res["profile"]["examples"]]
+            self.assertIn("good0", labels)
+            self.assertNotIn("bad0", labels)
+            self.assertNotEqual(res["profile"]["film_norm"], norm_before)
+            # Correction survives restart.
+            restarted = DemoState(device="cpu", root=Path(tmp), persistent=True)
+            self.assertIn("good0", [e["text"] for e in restarted.profile_info()["examples"]])
+
+    def test_best_ensemble_tta_and_beam_rescoring(self):
+        """Verify beam-candidate CTC rescoring, slant TTA, and synchronized multi-model 'best' mode."""
+        from demo import DemoState
+        from glyph_core import DEFAULT_RULE, ctc_rescore_ensemble, discover_models, score_slant_tta, top_k_prefix_beams
+
+        self.assertEqual(DEFAULT_RULE.shrink, 8.0)
+        models = discover_models()
+        if not models:
+            self.skipTest("No trained .pt checkpoints in artifacts/")
+
+        state = DemoState(device="cpu", persistent=False)
+        self.assertEqual(state.model_name, "best")
+        self.assertTrue(state.best_mode_enabled)
+        # Confirm 5 drawn words -> all member engines synchronize and activate together.
+        ids = []
+        for i in range(5):
+            b = Image.new("L", (220, 64), 255)
+            ImageDraw.Draw(b).text((24, 18), f"word{i}", fill=0)
+            ids.append(state.confirm(dict(image=_data_url(b), text=f"word{i}", trim_margin=True))["id"])
+        info = state.profile_info()
+        self.assertTrue(info["active"])
+        self.assertEqual(info["count"], 5)
+        # Verify every member engine received the same 5 words.
+        sess = state._get_session()
+        for m in state.available:
+            self.assertEqual(len(sess.profiles[m]._examples), 5)
+        # Slant TTA + beam-candidate rescoring runs end-to-end on real image.
+        probe = Image.new("L", (240, 72), 255)
+        ImageDraw.Draw(probe).text((30, 22), "hello", fill=0)
+        res = state.predict(dict(image=_data_url(probe), trim_margin=True))
+        self.assertEqual(res["profile"]["model"], "best")
+        self.assertGreater(len(res["slices"]), 0)
+        # Verify top_k_prefix_beams & beam_candidates flag directly.
+        eng = state.engine
+        from glyph_core import strip, trim_margin
+        arr = strip(trim_margin(probe))
+        tta = score_slant_tta(eng.recognizer, arr, None)
+        self.assertEqual(len(tta), 3)
+        beams = top_k_prefix_beams(tta[1], beam_size=4)
+        self.assertGreaterEqual(len(beams), 1)
+        self.assertTrue(ctc_rescore_ensemble(tta, [0.6, 1.0, 0.6], beam_candidates=True))
+        # Correct + remove propagate to every member engine with exact unlearning.
+        state.correct(dict(id=ids[0], text="fixed0"))
+        for m in state.available:
+            self.assertIn("fixed0", [e.text for e in sess.profiles[m]._examples.values()])
+        state.remove(dict(id=ids[-1]))
+        self.assertFalse(state.profile_info()["active"])
+        self.assertEqual(state.profile_info()["film_norm"], 0.0)
+
+    def test_charnet_film_unlearning_and_demo_letter_mode(self):
+        """Verify char_strip, CharNet FiLM gradients, persistence, exact unlearning, and fallback."""
+        from demo import DemoState
+
+        # 1. Geometry and thin-stroke handling of char_strip.
+        im = Image.new("L", (140, 140), 255)
+        ImageDraw.Draw(im).ellipse((40, 30, 100, 110), outline=0, width=2)
+        arr = char_strip(im)
+        self.assertEqual(arr.shape, (28, 28))
+        self.assertEqual(arr.dtype, np.uint8)
+        self.assertTrue(arr.any())
+        self.assertGreater(int(arr.max()), 150)
+
+        # 2. Finite-difference FiLM gradient parity on CharNet in float64.
+        torch.manual_seed(19)
+        m64 = CharNet(dropout=0.0).double().eval().requires_grad_(False)
+        x64 = torch.from_numpy(arr[None, None].astype(np.float64) / 255.0)
+        x64 = x64 + 1e-3 * torch.randn_like(x64)
+        c0 = torch.zeros(1, code_size(m64), dtype=torch.float64, requires_grad=True)
+        loss0 = torch.nn.functional.cross_entropy(
+            char_logits_with_code(m64, x64, c0) / 1.5,
+            torch.tensor([CHAR_INDEX["O"]], dtype=torch.long),
+            reduction="sum",
+        )
+        (g,) = torch.autograd.grad(loss0, (c0,))
+        eps = 1e-5
+        for coord in (0, 19, 111, code_size(m64) - 1):
+            cp = torch.zeros(1, code_size(m64), dtype=torch.float64)
+            cn = torch.zeros(1, code_size(m64), dtype=torch.float64)
+            cp[0, coord] = eps
+            cn[0, coord] = -eps
+            with torch.no_grad():
+                lp = torch.nn.functional.cross_entropy(
+                    char_logits_with_code(m64, x64, cp) / 1.5,
+                    torch.tensor([CHAR_INDEX["O"]], dtype=torch.long),
+                    reduction="sum",
+                )
+                ln = torch.nn.functional.cross_entropy(
+                    char_logits_with_code(m64, x64, cn) / 1.5,
+                    torch.tensor([CHAR_INDEX["O"]], dtype=torch.long),
+                    reduction="sum",
+                )
+            fd = float((lp - ln) / (2 * eps))
+            self.assertAlmostEqual(float(g[0, coord]), fd, delta=max(1e-5, 1e-3 * abs(fd)))
+
+        # 3. DemoState integration with saved charnet.pt: predict, persist, correct, exact unlearn.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            # Without charnet.pt -> graceful fallback to word model CTC scoring.
+            fb = DemoState(device="cpu", root=tmp_root, persistent=False)
+            self.assertIsNone(fb.char_rec)
+            fb_pred = fb.predict(dict(image=_data_url(im), trim_margin=True, single_letter=True))
+            self.assertEqual(fb_pred["mode_kind"], "letter")
+            self.assertFalse(fb_pred["profile"]["char_profile"]["available"])
+
+            # Save a tiny CharNet checkpoint inside tmp_root/artifacts/charnet.pt.
+            torch.manual_seed(23)
+            model = CharNet(dropout=0.25).eval()
+            ckpt = tmp_root / "artifacts" / "charnet.pt"
+            save_char_checkpoint(model, ckpt, model_config=dict(dropout=0.25))
+            loaded, _ = load_char_checkpoint(ckpt, "cpu")
+            self.assertEqual(len(bn_channels(loaded)), len(bn_channels(model)))
+            self.assertEqual(len(CHAR_ALPHABET), 62)
+
+            st = DemoState(device="cpu", root=tmp_root, persistent=True)
+            self.assertIsNotNone(st.char_rec)
+            pred = st.predict(dict(image=_data_url(im), trim_margin=True, single_letter=True))
+            self.assertEqual(pred["mode_kind"], "letter")
+            self.assertEqual(len(pred["slices"]), 3)
+            self.assertTrue(pred["profile"]["char_profile"]["available"])
+            self.assertFalse(pred["profile"]["char_profile"]["active"])
+
+            # Confirm 3 distinct drawn glyphs -> activates letter profile.
+            ids = []
+            for i, ch in enumerate(("a", "b", "c")):
+                glyph = Image.new("L", (140, 140), 255)
+                d = ImageDraw.Draw(glyph)
+                d.ellipse((35 + i * 5, 35, 100 - i * 4, 105), outline=0, width=6)
+                d.line([(40, 35 + i * 10), (95, 100 - i * 8)], fill=0, width=5)
+                res = st.confirm(dict(image=_data_url(glyph), text=ch, single_letter=True))
+                self.assertTrue(res["id"].startswith("ch_"))
+                ids.append(res["id"])
+            cp_before = st.profile_info()["char_profile"]
+            self.assertTrue(cp_before["active"])
+            self.assertEqual(cp_before["count"], 3)
+            self.assertGreater(cp_before["film_norm"], 0.0)
+
+            # Persistence across restart.
+            restarted = DemoState(device="cpu", root=tmp_root, persistent=True)
+            cp_re = restarted.profile_info()["char_profile"]
+            self.assertEqual(cp_re["count"], 3)
+            self.assertAlmostEqual(cp_re["film_norm"], cp_before["film_norm"], places=4)
+
+            # Edit / correct updates FiLM direction in place.
+            cor = restarted.correct(dict(id=ids[0], text="Z"))
+            self.assertNotEqual(cor["profile"]["char_profile"]["film_norm"], cp_before["film_norm"])
+
+            # Exact unlearning on remove below minimum (3 -> 2).
+            rem = restarted.remove(dict(id=ids[-1]))
+            self.assertFalse(rem["profile"]["char_profile"]["active"])
+            self.assertEqual(rem["profile"]["char_profile"]["film_norm"], 0.0)
+
+            # Reset clears letter profile cleanly.
+            rst = restarted.reset()
+            self.assertEqual(rst["profile"]["char_profile"]["count"], 0)
+
+            # Reject multi-character label in Letter mode.
+            with self.assertRaises(ValueError):
+                restarted.confirm(dict(image=_data_url(im), text="ab", single_letter=True))
+
+            # Verify CharRecognizer standalone API.
+            rec = CharRecognizer(ckpt, device="cpu")
+            self.assertEqual(len(rec.predict(arr, topk=3)), 3)
 
 
 if __name__ == "__main__":

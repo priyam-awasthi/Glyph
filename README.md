@@ -2,6 +2,8 @@
 
 **Local, reversible writer personalization for visual handwritten word recognition.**
 
+**[Try the live browser demo →](https://priyam-awasthi-glyph.static.hf.space)** *(free, zero install, runs 100% in your browser — [Space page](https://huggingface.co/spaces/priyam-awasthi/Glyph))*
+
 ![Glyph local web demo](preview.png)
 
 Glyph transcribes handwritten words directly from pixels (no dictionary, spellchecker, or language model) and adapts to an individual writer from **5–10 confirmed words** — **without modifying any weights in the neural network**. All inference and profiles stay local on-device, and deleting or correcting a saved word exactly undoes its effect.
@@ -20,16 +22,21 @@ python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 2. Download the trained model checkpoint (9.5 MB)
+# 2. Download the trained model checkpoints (13.5 MB total)
 mkdir -p artifacts
 curl -L -o artifacts/v2_iam_gnhk.pt \
   https://github.com/priyam-awasthi/Glyph/releases/download/v1.0/v2_iam_gnhk.pt
+curl -L -o artifacts/charnet.pt \
+  https://github.com/priyam-awasthi/Glyph/releases/download/v1.0/charnet.pt
 
 # 3. Launch the local web demo
 .venv/bin/python -B demo.py
 ```
 
-Open **`http://127.0.0.1:8765`**. Confirmed examples persist locally in `profiles/demo/` (gitignored; pass `--ephemeral` for a temporary session), and UI settings persist in browser `localStorage`. Without model weights in `artifacts/`, `demo.py` still opens in preview mode so you can inspect the interface.
+Open **`http://127.0.0.1:8765`**. Highlights:
+- **Drawing-first writing bench (`Word` | `Letter`):** smoothed Bézier ink on a ruled canvas, tuned stroke weights (`Fine` / `Med` / `Bold`), optional practice prompts (`Shuffle`), dedicated **`Letter` mode** backed by `CharNet` (`62` classes `0–9`, `A–Z`, `a–z`, with `Top matches` confidence cards and automatic fallback to the word model if `charnet.pt` is absent), smart word/letter padding, and one-click `Yes, "…"` confirmation or typed correction.
+- **Previous drawings & accuracy over time:** logs each predict-before-confirm attempt (thumbnail, `Default` guess, `Personal` guess, `You wrote`, `Exact` / `Fixed` / `Miss` badge), renders a live cumulative accuracy SVG curve, and supports inline **`Edit`** (`POST /api/correct`) and **`×`** exact unlearning (`POST /api/remove`).
+- **Persistence:** confirmed examples persist locally in `profiles/demo/` (gitignored; pass `--ephemeral` for a temporary session), and UI preferences + attempt history persist in browser `localStorage`. Without model weights in `artifacts/`, `demo.py` still opens in preview mode.
 
 ### CLI Usage
 
@@ -43,6 +50,10 @@ Open **`http://127.0.0.1:8765`**. Confirmed examples persist locally in `profile
 # Check macOS ARM64 preflight before importing PyTorch
 .venv/bin/python -B glyph_core.py preflight
 ```
+
+### Hosted Demo (Zero Install)
+
+A free, zero-server browser build runs directly at **[priyam-awasthi-glyph.static.hf.space](https://priyam-awasthi-glyph.static.hf.space)** using exported `word.onnx` and `char.onnx` models in WebAssembly (`localStorage` saves each visitor's previous inputs and reversible profile privately on-device). For running the Python backend in multi-visitor mode, `demo.py` also accepts `--hosted` and `--fetch-weights`.
 
 ---
 
@@ -95,12 +106,26 @@ Expanded training **+55%** (`60,579 → 93,975` real English words: IAM train + 
 | `v2_iam_extra` (`CRNNv2` + SE + aug) | 70,421 | 82.29% | 5.96% | 82.62% | 5.87% |
 | `v2_iam_gnhk` (`CRNNv2` + GNHK) | **93,975** | **83.21%** | **5.58%** | **83.63%** | **5.51%** |
 | Naive frame-logit avg *(peak-shift collision)* | — | 73.78% | 7.85% | 74.17% | 8.06% |
-| **CTC-rescored `top4` / `all_5`** | — | **85.69%** | **4.73%** | **86.56%** | **4.41%** |
+| `v2_iam_gnhk` + mild slant TTA *(single model, ±0.12)* | — | — | — | **84.54%** | **5.20%** |
+| **3-model CTC-rescored + beam-4 + slant TTA** *(default in `demo.py`)* | — | — | — | **86.57%** | **4.42%** |
+| **CTC-rescored `top4` / `all_5`** *(Phase 2 offline ensemble)* | — | **85.69%** | **4.73%** | **86.56%** | **4.41%** |
 
-- **−32.2% relative CER on val 1** (`6.98% → 4.73%`), **−32.9% on val 2** (`6.57% → 4.41%`).
+- **−32.7% relative CER on val 2** (`6.57% → 4.42%`, **+5.14 pp** exact vs Phase 1 baseline `crnn410` using only 3 models + slant TTA, live inside `demo.py`!).
+- **Single-checkpoint visitors benefit too:** mild slant TTA (`±0.12`) lifts `v2_iam_gnhk` alone from `83.63% → 84.54%` exact (`5.51% → 5.20%` CER) with zero extra download.
+- **Improved personalization shrinkage (`shrink=8.0`):** across 3 independent support-split seeds (`410`, `862`, `1211`, 43 val-2 writers), stronger shrinkage raised single-model `k=10` gain from `+0.55 → +0.64 pp` and cut 3-model ensemble harm rate at `k=5` from `21.7% → 18.6%` (`k=10`: `24.0% → 20.2%`, **`+0.66 pp`** on top of the `86.57%` ensemble).
 - **ALL-CAPS single model:** `63.16%` (`21.26%` CER) → **`89.47%` (`5.12%` CER)**.
-- Frozen-base FiLM stacks on Phase 2 backbones (`v2_iam_extra + FiLM`: **+1.17 pp** novel val 2; `v2_iam_gnhk + FiLM`: **+0.72 pp**).
 - Exact unlearning verified: **`0/42`** recovery mismatches after deleting corrupted examples.
+
+### Isolated Character Recognition (`CharNet`, EMNIST ByClass)
+Dedicated `1.05M`-parameter SE-ResNet (`4.2 MB` checkpoint, local-only `artifacts/charnet.pt`) trained on writer-varied **EMNIST ByClass** (`62` classes: `0–9`, `A–Z`, `a–z`, `cap=4,000/class/epoch` balanced resampling from `628,139` training samples to counter the `20×` digit/letter imbalance), paired with EMNIST-matched framing (`24×24` in `28×28` + `0.8px` Gaussian anti-aliasing halo) and reversible 3-example FiLM personalization:
+
+| Evaluation Split | Top-1 Exact | Top-2 | Case-Insensitive | Macro (62-class) |
+|---|---:|---:|---:|---:|
+| **Official EMNIST ByClass test** (`116,323` chars) | **82.60%** | **95.74%** | **87.33%** | **72.92%** |
+| 4 handwritten/print fonts (`a–z`, `A–Z`, `208` chars)* | **72.6%** | **95.2%** | **88.5%** | — |
+| 4 handwritten/print fonts (`0–9`, `40` digits)* | **92.5%** | — | — | — |
+
+*\*Bradley Hand Bold, ChalkboardSE, Comic Sans MS, Georgia (vs `54.3%` top-1 with the word model + 1-char CTC fallback). Including extreme cursive SnellRoundhand: `64.9%` top-1 / `87.5%` top-2 letters, `92.5%` digits.*
 
 ---
 
@@ -126,5 +151,5 @@ Glyph/
 ## Notes on Development, Data & Limitations
 
 - **AI-assisted development:** Built iteratively with AI coding tools used to accelerate scaffolding, UI polish, and refactoring, with core architecture, evaluation splits, testing, and debugging reviewed and verified locally.
-- **Data & licensing:** Raw datasets and binary weights are not committed. Trained on the **IAM Handwriting Database** (CC BY-NC 4.0, noncommercial research only; Marti & Bunke, 2002; [Zenodo 19003721](https://zenodo.org/records/19003721)) and **GNHK** (CC-BY-4.0).
+- **Data & licensing:** Raw datasets and binary weights are not committed. Trained on the **IAM Handwriting Database** (CC BY-NC 4.0, noncommercial research only; Marti & Bunke, 2002; [Zenodo 19003721](https://zenodo.org/records/19003721)), **GNHK** (CC-BY-4.0), and **EMNIST ByClass** (NIST SD19, local research input only for `CharNet`; Cohen et al., 2017).
 - **Limitations & roadmap:** Isolated single words only (no full-page note segmentation yet), ~26.6% (`33/124`) of IAM test writers saw slight declines at 10 random labels, and IAM lacks verified multi-session timestamps. Planned next steps: full-page note segmentation (page → lines → words) and an always-on client-side browser demo.

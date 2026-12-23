@@ -12,6 +12,7 @@ data/
 artifacts/
 *.pt
 *.pth
+*.onnx
 *.npz
 *.u8
 *.tar
