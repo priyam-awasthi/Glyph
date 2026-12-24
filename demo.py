@@ -2317,7 +2317,7 @@ def smart_trim(image: Image.Image, *, single_letter: bool = False) -> Image.Imag
     if float((inner > 40).mean()) < 0.12:
         t = trim_margin(im.filter(ImageFilter.MinFilter(3)))
     w, h = t.size
-    if single_letter or (w / max(1, h) < 1.2):
+    if single_letter:
         px, py = round(h * 0.10), round(h * 0.45)
         out = Image.new("L", (w + 2 * px, h + 2 * py), 255)
         out.paste(t, (px, py))

@@ -335,11 +335,13 @@ class RealCheckpointAndDemoTests(unittest.TestCase):
         """Verify smart_trim preserves narrow single-letter headroom and /api/correct updates state."""
         from demo import DemoState, smart_trim
 
-        # Narrow single letter gets vertical padding while wide words keep tight crop.
+        # Narrow single letter gets vertical padding only in single_letter mode; words stay tight.
         narrow = Image.new("L", (160, 160), 255)
         ImageDraw.Draw(narrow).ellipse((65, 50, 95, 110), outline=0, width=5)
-        st = smart_trim(narrow)
+        st = smart_trim(narrow, single_letter=True)
         self.assertGreater(st.height, 62 * 1.6)
+        st_word = smart_trim(narrow, single_letter=False)
+        self.assertLess(st_word.height, 80)
 
         wide = Image.new("L", (400, 140), 255)
         ImageDraw.Draw(wide).text((60, 55), "hello", fill=0)

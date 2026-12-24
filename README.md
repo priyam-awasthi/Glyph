@@ -139,7 +139,7 @@ Dedicated `1.05M`-parameter SE-ResNet (`4.2 MB` checkpoint, local-only `artifact
 
 ```text
 Glyph/
-├── glyph_core.py      # Engine & CLI: preflight, preprocessing, CRNN/CRNNv2, CTC, FiLM, training
+├── glyph_core.py      # Engine & CLI: preflight, preprocessing, CRNN/CRNNv2/CharNet, CTC, FiLM, training
 ├── demo.py            # Local web app (embedded HTML/CSS/JS, zero external dependencies)
 ├── test_glyph.py      # Verification tests (CTC, finite-diff gradients, persistence, unlearning)
 ├── preview.png        # Screenshot of the local web UI

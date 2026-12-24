@@ -4,7 +4,7 @@ Self-contained single-module implementation covering:
   1. macOS arm64 sysctlbyname preflight (runs safely before importing PyTorch)
   2. Image normalization (32×W grayscale ink strips) & CTC alphabet/decoding
   3. Neural recognizers: CRNN (v1) and SE-CRNNv2 (v2), unrestricted CTC loss
-  4. Weight-frozen writer conditioning: 1,920-d FiLM visual gradients + frame memory
+  4. Weight-frozen writer conditioning: FiLM visual gradients (1,920-d / 2,688-d) + frame memory
   5. Stateless inference, alignment-free CTC-rescoring ensemble, and training helpers
   6. Local, bounded, atomic, exactly reversible user profiles (GlyphEngine)
 
@@ -1542,6 +1542,10 @@ def char_logits_with_code(model: CharNet, x: torch.Tensor, code: torch.Tensor | 
     """Functional FiLM at every BatchNorm2d output of CharNet (leaves weights untouched)."""
     if code is None:
         return model(x)
+    if model.training:
+        raise ValueError("Conditioned CharNet inference requires eval() mode")
+    if code.ndim != 2 or code.shape[1] != code_size(model) or code.shape[0] not in (1, len(x)):
+        raise ValueError("Incompatible CharNet writer FiLM code shape")
     pos = 0
 
     def walk(op, a):
