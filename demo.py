@@ -123,6 +123,21 @@ HTML = """<!DOCTYPE html>
     font-weight: 700;
     letter-spacing: -0.028em;
     line-height: 0.96;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+  .beta-tag {
+    font-family: var(--mono);
+    font-size: 0.62rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--accent);
+    border: 1px solid var(--accent);
+    background: var(--accent-wash);
+    padding: 2px 6px;
+    transform: translateY(-4px);
   }
   .brand p {
     margin: 5px 0 0;
@@ -1043,12 +1058,11 @@ HTML = """<!DOCTYPE html>
 <div class="shell">
   <header class="masthead">
     <div class="brand">
-      <h1>Glyph</h1>
+      <h1>Glyph <span class="beta-tag" title="Actively developing — accuracy and features are still improving">Beta</span></h1>
       <p>Handwriting recognition that adapts to your writing</p>
     </div>
     <div class="masthead-meta">
       <select id="modelSel" aria-label="Recognition mode"></select>
-      <span class="meta-line" id="deviceLabel">ON-DEVICE · PRIVATE</span>
     </div>
   </header>
 
@@ -1090,7 +1104,7 @@ HTML = """<!DOCTYPE html>
           <span class="prompt-word" id="promptWord" title="Click to swap practice prompt">hello</span>
           <button class="link-btn" id="shufflePromptBtn" type="button">Shuffle</button>
         </div>
-        <span class="meta-line" id="kindHint" style="font-size:0.66rem;">Use Med or Bold for clearest reads</span>
+        <span class="meta-line" id="kindHint" style="font-size:0.66rem;">Best on full words — mid-word guesses may look off</span>
       </div>
 
       <div class="canvas-frame" id="canvasFrame">
@@ -1144,9 +1158,8 @@ HTML = """<!DOCTYPE html>
       </div>
 
       <form class="learn-bar" id="confirmForm">
-        <input type="text" id="confirmText" placeholder="Or type the right word to correct Glyph" autocomplete="off" />
-        <button type="button" class="confirm-yes" id="yesBtn" style="display:none;">Yes, right</button>
-        <button type="submit" class="commit">Save &amp; learn</button>
+        <input type="text" id="confirmText" placeholder="Type the right word to correct Glyph" autocomplete="off" />
+        <button type="submit" class="commit" id="submitBtn">Save &amp; learn</button>
       </form>
 
       <details class="inspector" id="inspector">
@@ -1203,8 +1216,7 @@ HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-      <div class="ledger-footer">
-        <span id="frameInfo">Saved on this device</span>
+      <div class="ledger-footer" style="justify-content:flex-end;">
         <button class="danger-link" id="resetBtn">Reset profile</button>
       </div>
     </aside>
@@ -1256,7 +1268,7 @@ HTML = """<!DOCTYPE html>
   <div class="sr-only" id="liveAnnounce" aria-live="polite"></div>
 
   <footer class="colophon">
-    <span id="colophonLeft">Visual recognition only · no autocorrect · zero uploads</span>
+    <span id="colophonLeft">Visual recognition only · no autocorrect</span>
     <span>Keys: ⌘Z undo · ⌘⇧Z redo · ← / → next · Enter save</span>
   </footer>
 </div>
@@ -1447,7 +1459,7 @@ window.addEventListener('pointerup', () => {
 function resetPredictionUI() {
   lastPred = { base: '', pers: '', changed: false, active: false, stripPng: '' };
   document.getElementById('truthRow').style.display = 'none';
-  document.getElementById('yesBtn').style.display = 'none';
+  document.getElementById('confirmText').value = '';
   document.getElementById('basePred').textContent = '—'; document.getElementById('basePred').classList.add('empty');
   document.getElementById('persPred').textContent = '—'; document.getElementById('persPred').classList.add('empty');
   const isAct = Boolean(lastProfileObj && lastProfileObj.active);
@@ -1459,6 +1471,7 @@ function resetPredictionUI() {
   document.getElementById('latencyBadge').textContent = '';
   document.getElementById('slices').innerHTML = '';
   document.getElementById('inspector').open = false;
+  updateConfirmButton();
 }
 
 function clearCanvasOnly() {
@@ -1488,9 +1501,12 @@ function setInputKind(kind, reread = true) {
   document.getElementById('placeholder').textContent = inputKind === 'letter'
     ? 'Draw one letter or digit'
     : 'Draw a word here';
-  document.getElementById('confirmText').placeholder = inputKind === 'letter'
-    ? 'Or type the right letter or digit'
-    : 'Or type the right word to correct Glyph';
+  document.getElementById('kindHint').textContent = inputKind === 'letter'
+    ? 'Use Med or Bold for clearest reads'
+    : 'Best on full words — mid-word guesses may look off';
+  document.getElementById('confirmText').placeholder = (hasContent && lastPred.pers && currentSampleIdx === null)
+    ? lastPred.pers
+    : defaultConfirmPlaceholder();
   document.getElementById('inspectorTitle').textContent = inputKind === 'letter'
     ? 'How it read this letter'
     : 'How it read this word';
@@ -1700,14 +1716,8 @@ function renderProfile(p) {
   document.getElementById('stNorm').textContent = view.film_norm.toFixed(3);
   isHosted = Boolean(p.hosted);
   document.getElementById('consentBar').style.display = isHosted ? 'block' : 'none';
-  document.getElementById('frameInfo').textContent = isHosted
-    ? 'History saved in browser · private session'
-    : (p.persistent ? 'Saved on this device' : 'Temporary session');
   document.getElementById('resetBtn').textContent = isHosted ? 'Delete profile' : 'Reset profile';
-  document.getElementById('deviceLabel').textContent = isHosted ? 'HOSTED · PRIVATE SESSION' : 'ON-DEVICE · PRIVATE';
-  document.getElementById('colophonLeft').textContent = isHosted
-    ? 'Visual recognition only · no autocorrect · session-isolated'
-    : 'Visual recognition only · no autocorrect · zero uploads';
+  document.getElementById('colophonLeft').textContent = 'Visual recognition only · no autocorrect';
   document.getElementById('untrainedNotice').style.display = p.untrained ? 'block' : 'none';
   if (!hasContent) {
     document.getElementById('persTag').textContent = view.active ? 'Active' : 'Learning';
@@ -2001,12 +2011,24 @@ document.getElementById('clearLogBtn').onclick = () => {
   toast('History cleared');
 };
 
-// In predictCurrent, store stripPng and show one-click "Yes, right" button when applicable.
-function updateYesButton() {
-  const yb = document.getElementById('yesBtn');
-  const canYes = currentSampleIdx === null && hasContent && Boolean(lastPred.pers);
-  yb.style.display = canYes ? 'inline-flex' : 'none';
-  if (canYes) yb.textContent = `Yes, "${lastPred.pers}"`;
+function defaultConfirmPlaceholder() {
+  return inputKind === 'letter' ? 'Type the right letter or digit' : 'Type the right word to correct Glyph';
+}
+function updateConfirmButton() {
+  const inp = document.getElementById('confirmText');
+  const btn = document.getElementById('submitBtn');
+  const typed = inp.value.trim();
+  const hasPred = Boolean(lastPred.pers);
+  if (hasContent && hasPred && !typed && currentSampleIdx === null) {
+    btn.className = 'confirm-yes';
+    btn.textContent = `Yes, "${lastPred.pers}"`;
+  } else {
+    btn.className = 'commit';
+    btn.textContent = 'Save & learn';
+  }
+  if (currentSampleIdx === null) {
+    inp.placeholder = (hasContent && hasPred) ? lastPred.pers : defaultConfirmPlaceholder();
+  }
 }
 
 async function submitConfirmation(text) {
@@ -2066,7 +2088,7 @@ async function submitConfirmation(text) {
   if (currentSampleIdx !== null) predictCurrent();
 }
 
-document.getElementById('yesBtn').onclick = () => submitConfirmation(lastPred.pers);
+document.getElementById('confirmText').addEventListener('input', updateConfirmButton);
 async function predictCurrent() {
   if (!hasContent) return toast('Draw a word or select a sample first.');
   if (currentSampleIdx === null && !hasUploadConsent()) return;
@@ -2096,7 +2118,7 @@ async function predictCurrent() {
   lastPred = { base: res.base_text, pers: res.personal_text, changed: Boolean(res.changed), active: Boolean(activeView.active), stripPng: res.strip_png || '' };
   persCard.classList.toggle('adapted', lastPred.changed);
   applyPersStatusTag();
-  updateYesButton();
+  updateConfirmButton();
   document.getElementById('liveAnnounce').textContent = res.personal_text
     ? `Predicted ${res.personal_text}` : 'No text recognized';
 
@@ -2133,8 +2155,9 @@ async function predictCurrent() {
       renderScoreboard();
     }
   } else if (!document.activeElement || document.activeElement.id !== 'confirmText') {
-    document.getElementById('confirmText').value = res.personal_text;
+    document.getElementById('confirmText').value = '';
   }
+  updateConfirmButton();
   renderTruth(currentTruth, res.base_text, res.personal_text);
   renderProfile(res.profile);
 }
@@ -2174,7 +2197,9 @@ document.getElementById('revealBtn').onclick = () => {
 
 document.getElementById('confirmForm').onsubmit = async e => {
   e.preventDefault();
-  await submitConfirmation(document.getElementById('confirmText').value);
+  const typed = document.getElementById('confirmText').value.trim();
+  const val = typed || (currentSampleIdx === null ? lastPred.pers : '');
+  await submitConfirmation(val);
 };
 
 document.getElementById('consentChk').onchange = e => {
